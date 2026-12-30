@@ -3,7 +3,13 @@
 # Run it on the print server, in PowerShell ISE as administrator (F5).
 # It only reads. Two steps that change something are asked first; Enter means no.
 # The screen shows the real printer names. The report shows only stand-ins (DEV001, PC001, ...).
+#
+#   .\todo.ps1           the report is saved on the Desktop
+#   .\todo.ps1 -Debug    the report is also mailed, with the settings in todo.psd1 (see todo.example.psd1)
 
+param([switch]$Debug)
+
+$Version    = '2026-12-30.3'
 $PortalRoot = 'C:\inetpub\wwwroot\PrintScanCentral'
 
 # ---- The printers of the to-do list ---------------------------------------------------
@@ -15,6 +21,7 @@ $WrongType = 'DEV003','DEV291'      # saved as "print only", but this model can 
 $Computer  = 'DEV080','DEV239'
 $Toner     = 'DEV123','DEV175','DEV278','DEV231'
 $TestScan  = 'DEV108'
+$ToReserve = 'DEV001','DEV300'      # have no DHCP reservation yet
 $Reserved  = 'DEV011','DEV014','DEV015','DEV016','DEV017','DEV023','DEV073','DEV108','DEV109','DEV131',
              'DEV145','DEV177','DEV178','DEV179','DEV182','DEV183','DEV228','DEV230','DEV236','DEV289'
                                     # were on DHCP and got a reservation on 30 December
@@ -37,6 +44,60 @@ if (-not (Test-Administrator)) {
     Write-Host "Please start PowerShell ISE as administrator, and run this again." -ForegroundColor Red
     return
 }
+
+# The mail settings are read first: a mistake in them must not show up only after all the checks.
+function Get-MailSettings {
+    if (-not $PSScriptRoot) { throw 'save this script as a file first, with todo.psd1 in the same folder' }
+    $path = Join-Path $PSScriptRoot 'todo.psd1'
+    if (-not (Test-Path $path)) { throw "there is no todo.psd1 in $PSScriptRoot. Copy todo.example.psd1 to that name and fill it in" }
+    try { $own = Import-PowerShellDataFile $path -ErrorAction Stop } catch { throw "todo.psd1 cannot be read: $($_.Exception.Message)" }
+    $portal = @{}
+    try {
+        $web = [xml][IO.File]::ReadAllText((Join-Path $PortalRoot 'web.config'))
+        foreach ($a in $web.SelectNodes('//appSettings/add')) { $portal[$a.key] = $a.value }
+    } catch { }     # then todo.psd1 has to have them all
+    $m = @{
+        To           = @($own.To | Where-Object { $_ })
+        From         = [string]$(if ($own.From)       { $own.From }       else { $portal['SmtpFrom'] })
+        Server       = [string]$(if ($own.SmtpServer) { $own.SmtpServer } else { $portal['SmtpServer'] })
+        Port         = [int]$(if ($own.SmtpPort)      { $own.SmtpPort }   elseif ($portal['SmtpPort']) { $portal['SmtpPort'] } else { 25 })
+        UseTls       = [bool]$own.UseTls
+        WindowsLogin = [bool]$own.WindowsLogin
+    }
+    if ($m.To.Count -eq 0) { throw 'todo.psd1 has no address in To' }
+    if (-not $m.Server)    { throw 'there is no mail server in todo.psd1 or in the web.config of the portal' }
+    foreach ($address in $m.To + $m.From) {
+        try { $null = New-Object Net.Mail.MailAddress($address) } catch { throw "todo.psd1: '$address' is not a mail address" }
+        if ($address -match '@example\.com$') { throw "todo.psd1 still has the example address $address" }
+    }
+    return $m
+}
+function Send-Report($settings, [string]$path, [string]$text) {
+    $message = New-Object Net.Mail.MailMessage
+    $client  = New-Object Net.Mail.SmtpClient($settings.Server, $settings.Port)
+    # The portal scripts accept any certificate, as printers need. For mail it has to be a real one.
+    $accept = [Net.ServicePointManager]::ServerCertificateValidationCallback
+    [Net.ServicePointManager]::ServerCertificateValidationCallback = $null
+    try {
+        $message.From = $settings.From
+        foreach ($a in $settings.To) { $message.To.Add($a) }
+        $message.Subject = 'To-do report ' + $started.ToString('yyyy-MM-dd HH:mm')
+        $message.Body    = $text
+        $message.Attachments.Add((New-Object Net.Mail.Attachment($path)))
+        $client.EnableSsl = $settings.UseTls
+        $client.UseDefaultCredentials = $settings.WindowsLogin
+        $client.Timeout = 60000
+        $client.Send($message)
+    } finally {
+        [Net.ServicePointManager]::ServerCertificateValidationCallback = $accept
+        $message.Dispose(); $client.Dispose()
+    }
+}
+if ($Debug) {
+    try { $mail = Get-MailSettings }
+    catch { Write-Host "Nothing was done: $($_.Exception.Message)." -ForegroundColor Red; return }
+}
+
 Set-Location $PortalRoot
 . (Join-Path $scripts 'DeviceProbe.ps1')
 . (Join-Path $scripts 'DevicesJsonLock.ps1')
@@ -110,6 +171,7 @@ $started = Get-Date
 
 $report.Add('To-do report')
 $report.Add('Generated : ' + $started.ToString('yyyy-MM-dd HH:mm'))
+$report.Add("Script    : $Version")
 $report.Add("Answers   : check=$mayCheck plan=$mayPlan")
 
 # ---- 1. Offline printers --------------------------------------------------------------
@@ -234,6 +296,13 @@ foreach ($id in $Reserved) {
 Say '' "new reservations of 30 December, in use: $($used.Count) of $($Reserved.Count)"
 if ($unused.Count)  { Say '' "not used yet: $($unused -join ', ')" 'Yellow' }
 if ($unknown.Count) { Say '' "no DHCP record found: $($unknown -join ', ')" 'Yellow' }
+foreach ($id in $ToReserve) {
+    $n = [string]$real[$id]
+    if (-not $devices.ContainsKey($n)) { Say $id 'is no longer in the portal' 'Green'; continue }
+    $state = Get-AddressState $n
+    if ($state -match 'Reservation') { Say $id "has its reservation now, $state" 'Green' }
+    else                             { Say $id "no reservation yet, $state" 'Yellow' }
+}
 if (-not $mayPlan) { Say '' 'count and plan: not done (your answer was no)' }
 else {
     Add-Output (Invoke-PortalScript 'Sync-DhcpLeaseStatus.ps1' | Select-Object -Last 120)
@@ -291,7 +360,19 @@ try {
     [IO.File]::WriteAllText($out, $text, (New-Object Text.UTF8Encoding($true)))
     Write-Host ''
     Write-Host ("Done in {0:0} minutes. Lines taken out because they looked like a name: {1}" -f ((Get-Date) - $started).TotalMinutes, $bad.Count)
-    Write-Host "Send this file: $out" -ForegroundColor Green
+    if ($Debug) {
+        # The to-do part is the text of the mail, the whole report is the attachment.
+        $end = $text.IndexOf('PrintScanCentral anonymised debug export')
+        try {
+            Send-Report $mail $out $(if ($end -gt 0) { $text.Substring(0, $end) } else { 'The report is attached.' })
+            Write-Host "Mailed to $($mail.To -join ', ') through $($mail.Server). A copy is here: $out" -ForegroundColor Green
+        } catch {
+            $why = $_.Exception; while ($why.InnerException) { $why = $why.InnerException }
+            Write-Host "NOT MAILED: $($why.Message)" -ForegroundColor Red
+            Write-Host 'If it says relay or access denied: put your work address in To, or set WindowsLogin to $true in todo.psd1.' -ForegroundColor Yellow
+            Write-Host "Send this file yourself: $out" -ForegroundColor Yellow
+        }
+    } else { Write-Host "Send this file: $out" -ForegroundColor Green }
     Write-Host 'Do not send a photo or a copy of this window: it shows the real names.' -ForegroundColor Yellow
 } catch {
     Write-Host "NO REPORT was written: $($_.Exception.Message)" -ForegroundColor Red
