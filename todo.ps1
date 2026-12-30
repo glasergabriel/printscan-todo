@@ -1,24 +1,23 @@
 # todo.ps1 - all open checks of the to-do list in one run, and one report to send back.
 #
 # Run it on the print server, in PowerShell ISE as administrator (F5).
-# It only reads. Four steps that change something are asked first; Enter means no.
+# It only reads. Two steps that change something are asked first; Enter means no.
 # The screen shows the real printer names. The report shows only stand-ins (DEV001, PC001, ...).
 
 $PortalRoot = 'C:\inetpub\wwwroot\PrintScanCentral'
 
 # ---- The printers of the to-do list ---------------------------------------------------
-$Offline  = 'DEV020','DEV023','DEV042','DEV091','DEV095','DEV098','DEV125','DEV203','DEV258',
-            'DEV001','DEV059','DEV089','DEV090','DEV119','DEV223','DEV250','DEV251'
-$Kyocera  = 'DEV106','DEV100','DEV102','DEV105','DEV123','DEV222','DEV244','DEV264','DEV265','DEV272','DEV275'
-$HpNoScan = 'DEV074','DEV076'
-$Computer = 'DEV080','DEV239'
-$Drivers  = [ordered]@{
-    'MX630'    = 'DEV109','DEV139','DEV158','DEV132','DEV095','DEV137','DEV237'
-    'P-4026iw' = 'DEV177','DEV178','DEV179','DEV182'
-}
-$Toner    = 'DEV123','DEV175','DEV278','DEV231'
-$NewOnes  = 'DEV300'
-$TestScan = 'DEV108'
+$Offline   = 'DEV020','DEV023','DEV042','DEV091','DEV095','DEV098','DEV125','DEV203','DEV258',
+             'DEV001','DEV059','DEV089','DEV090','DEV119','DEV223','DEV250','DEV251'
+$Kyocera   = 'DEV106','DEV100','DEV102','DEV105','DEV123','DEV222','DEV244','DEV264','DEV265','DEV272','DEV275'
+$HpNoScan  = 'DEV074','DEV076','DEV079'
+$WrongType = 'DEV003','DEV291'      # saved as "print only", but this model can scan
+$Computer  = 'DEV080','DEV239'
+$Toner     = 'DEV123','DEV175','DEV278','DEV231'
+$TestScan  = 'DEV108'
+$Reserved  = 'DEV011','DEV014','DEV015','DEV016','DEV017','DEV023','DEV073','DEV108','DEV109','DEV131',
+             'DEV145','DEV177','DEV178','DEV179','DEV182','DEV183','DEV228','DEV230','DEV236','DEV289'
+                                    # were on DHCP and got a reservation on 30 December
 
 # ---- Start ----------------------------------------------------------------------------
 $ErrorActionPreference = 'Continue'
@@ -104,107 +103,17 @@ function Get-AddressState([string]$name) {
 }
 
 Write-Host ''
-Write-Host 'Four questions first. Press Enter for no.' -ForegroundColor Yellow
-$mayRestart = Ask '1. Restart the portal, only if it still waits 15 seconds? Running scans are waited for'
-$mayCheck   = Ask '2. Where the scan service answers again: save that in the portal, and start one test scan that is cancelled at once?'
-$maySetA4   = Ask '3. Set the paper to A4 on the listed queues that have another size?'
-$mayPlan    = Ask '4. Make a new DHCP count and the reservation plan? This takes a few minutes and changes nothing on the DHCP server'
+Write-Host 'Two questions first. Press Enter for no.' -ForegroundColor Yellow
+$mayCheck = Ask '1. Where the scan service answers again: save that in the portal, and start one test scan that is cancelled at once?'
+$mayPlan  = Ask '2. Make a new DHCP count and the reservation plan? This takes a few minutes and changes nothing on the DHCP server'
 $started = Get-Date
 
 $report.Add('To-do report')
 $report.Add('Generated : ' + $started.ToString('yyyy-MM-dd HH:mm'))
-$report.Add("Answers   : restart=$mayRestart check=$mayCheck A4=$maySetA4 plan=$mayPlan")
+$report.Add("Answers   : check=$mayCheck plan=$mayPlan")
 
-# ---- 1. The 15 seconds ----------------------------------------------------------------
-Title '1. Wait of 15 seconds on secure scanners'
-
-# In a process of its own: Windows remembers the result within one.
-function Measure-Direct([string]$name) {
-    $job = Start-Job -ArgumentList $name {
-        param($h)
-        $ErrorActionPreference = 'Stop'     # no answer must not look like a quick one
-        $tcp = New-Object Net.Sockets.TcpClient($h, 443)
-        $ssl = New-Object Net.Security.SslStream($tcp.GetStream(), $false, { $true })
-        $w = [Diagnostics.Stopwatch]::StartNew()
-        $ssl.AuthenticateAsClient($h, $null, 15360, $false)
-        $w.Elapsed.TotalSeconds
-        $tcp.Close()
-    }
-    $null = Wait-Job $job -Timeout 40
-    $s = @(Receive-Job $job -ErrorAction SilentlyContinue)[0]
-    Remove-Job $job -Force
-    return $s
-}
-# The portal itself asks the scanner for its state (it gives up after 5 seconds).
-function Measure-Portal([string]$path) {
-    $w = [Diagnostics.Stopwatch]::StartNew()
-    try {
-        $r = Invoke-WebRequest -Uri "https://$env:COMPUTERNAME/$path" -UseDefaultCredentials -UseBasicParsing -TimeoutSec 90 `
-             -Headers @{ 'X-Requested-With' = 'XMLHttpRequest' } -ErrorAction Stop
-        return @{ Seconds = $w.Elapsed.TotalSeconds; Error = '' }
-    } catch { return @{ Seconds = $w.Elapsed.TotalSeconds; Error = $_.Exception.Message } }
-}
-function Measure-PortalScanners([string]$when) {
-    $first = Measure-Portal 'get-user.aspx'      # wakes the portal, so that its own start is not measured
-    if ($first.Error) { Say '' "The portal cannot be asked from here: $($first.Error)" 'Yellow'; return $null }
-    $slowest = 0
-    foreach ($n in $secure) {
-        $m = Measure-Portal ('get-feeder.aspx?name=' + [uri]::EscapeDataString($n))
-        $report.Add(("Portal, {0}: {1} answered after {2:0.0} s {3}" -f $when, $n, $m.Seconds, $m.Error))
-        Write-Host ("  Portal, {0}: {1} answered after {2:0.0} s {3}" -f $when, $n, $m.Seconds, $m.Error)
-        $slowest = [Math]::Max($slowest, $m.Seconds)
-    }
-    return $slowest
-}
-function Test-ScanRunning {
-    $lines = @(Get-Content (Join-Path $appData 'scan_engine.log') -Tail 200 -Encoding UTF8 -ErrorAction SilentlyContinue)
-    for ($i = $lines.Count - 1; $i -ge 0; $i--) {
-        if ($lines[$i] -match '\] (Downloaded to|Error:)') { return $false }
-        if ($lines[$i] -match '^(\S+ \S+) \[ScanEngine\] Starting scan') { return ([datetime]$Matches[1] -gt (Get-Date).AddMinutes(-3)) }
-    }
-    return $false
-}
-
-$policy = Get-Item 'HKLM:\SOFTWARE\Policies\Microsoft\SystemCertificates\ChainEngine\Config' -ErrorAction SilentlyContinue
-$set = if ($policy) { @($policy.GetValueNames() | ForEach-Object { "$_=$($policy.GetValue($_))" }) -join ', ' } else { '' }
-Say '' "Windows policy for certificate checks: $(if ($set) { $set } else { 'none' })"
-
-$recent = (@(Get-Content (Join-Path $appData 'scan_engine.log') -Tail 60 -Encoding UTF8 -ErrorAction SilentlyContinue) -join "`n").ToLower()
-$secure = @()
-foreach ($d in @($devices.Values | Where-Object { $_.protocol -eq 'escl-https' } | Sort-Object name)) {
-    if ($secure.Count -ge 2) { break }
-    if ($recent.Contains('//' + ([string]$d.name).ToLower())) { continue }     # may still have an open connection
-    if (Test-TcpPort $d.name 443) { $secure += [string]$d.name }
-}
-if ($secure.Count -eq 0) { Say '' 'No secure scanner answers now.' 'Yellow' }
-else {
-    foreach ($n in $secure) {
-        $s = Measure-Direct $n
-        $text = if ($s -eq $null) { "Windows: $n gave no answer" } else { "Windows: {0} answered after {1:0.0} s" -f $n, $s }
-        $report.Add($text); Write-Host "  $text"
-    }
-    $slow = Measure-PortalScanners 'now'
-    if ($slow -ge 4 -and $mayRestart) {
-        for ($i = 0; $i -lt 18 -and (Test-ScanRunning); $i++) { Write-Host '  a scan is running, waiting ...' -ForegroundColor DarkGray; Start-Sleep -Seconds 10 }
-        if (Test-ScanRunning) { Say '' 'NOT restarted: somebody is still scanning.' 'Yellow' }
-        else {
-            try {
-                Import-Module WebAdministration -ErrorAction Stop
-                Restart-WebAppPool -Name 'PrintScanCentral' -ErrorAction Stop
-                Say '' 'The portal was restarted.' 'Green'
-                Start-Sleep -Seconds 5
-                $slow = Measure-PortalScanners 'after the restart'
-            } catch { Say '' "The restart failed: $($_.Exception.Message)" 'Red' }
-        }
-    }
-    if ($slow -ne $null) {
-        if ($slow -ge 4) { Say '' 'RESULT: the portal still waits.' 'Yellow'; Add-ByHand '' 'The portal still waits on secure scanners: restart it, and run this again.' }
-        else             { Say '' 'RESULT: good, the wait is gone.' 'Green' }
-    }
-}
-
-# ---- 2. Offline printers --------------------------------------------------------------
-Title '2. Printers marked offline'
+# ---- 1. Offline printers --------------------------------------------------------------
+Title '1. Printers marked offline'
 foreach ($id in $Offline) {
     $n = $real[$id]
     if (-not $devices.ContainsKey([string]$n)) { Say $id 'is no longer in the portal' 'Green'; continue }
@@ -215,8 +124,8 @@ foreach ($id in $Offline) {
     }
 }
 
-# ---- 3. Scan service ------------------------------------------------------------------
-Title '3. Printers that do not scan'
+# ---- 2. Scan service ------------------------------------------------------------------
+Title '2. Printers that do not scan'
 foreach ($id in $Kyocera + $HpNoScan) {
     $n = [string]$real[$id]
     if (-not $devices.ContainsKey($n)) { Say $id 'is no longer in the portal' 'Green'; continue }
@@ -232,57 +141,36 @@ foreach ($id in $Kyocera + $HpNoScan) {
     else               { Say $id "scan service off (answer $code), $(Get-AddressState $n)" 'Yellow'; Add-ByHand $id $fix }
 }
 
-# ---- 4. A computer where a printer should be ------------------------------------------
-Title '4. A Windows computer answers instead of the printer'
-foreach ($id in $Computer) {
-    $n  = [string]$real[$id]
-    $ip = Get-Address $n
-    if ($ip -eq '') { Say $id 'has no DNS address' 'Yellow'; Add-ByHand $id 'No DNS address: is this printer still there?'; continue }
-    $server = ''
-    try { $server = [string](Invoke-WebRequest -Uri "http://$n/" -UseBasicParsing -TimeoutSec 8 -ErrorAction Stop).Headers['Server'] }
-    catch { if ($_.Exception.Response) { $server = [string]$_.Exception.Response.Headers['Server'] } }
-    $printPort = Test-TcpPort $n 9100
-    Say $id ("web server: {0}, print port open: {1}, {2}" -f $(if ($server) { $server } else { 'none' }), $printPort, (Get-AddressState $n)) $(if ($printPort) { 'Green' } else { 'Yellow' })
-
-    $lease = Get-Lease $ip
-    $known = Get-Hex ([string]$devices[$n].dhcpLease.mac)
-    $nb    = @(nbtstat -A $ip 2>$null) -join "`n"
-    $pcName = if ($nb -match '(?m)^\s*(\S+)\s+<00>\s+UNIQUE') { $Matches[1] } else { '' }
-    $pcMac  = if ($nb -match '=\s*((?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2})') { Get-Hex $Matches[1] } else { '' }
-    if ($pcName) { $learn.Add(@($pcName, 'PC')) }
-    if ($lease -and $lease.HostName) { $learn.Add(@([string]$lease.HostName, 'PC')); $learn.Add(@(([string]$lease.HostName -split '\.')[0], 'PC')) }
-    Say $id ("name of the computer: {0}, name in DHCP: {1}" -f $(if ($pcName) { $pcName } else { 'not given' }), $(if ($lease -and $lease.HostName) { $lease.HostName } else { 'none' }))
-    # The first half of a network card address only names its maker.
-    $maker = { param($hex) if ($hex.Length -ge 6) { $hex.Substring(0, 2) + '-' + $hex.Substring(2, 2) + '-' + $hex.Substring(4, 2) } else { 'unknown' } }
-    Say $id ("maker code of the network card: known printer {0}, computer that answers {1}, DHCP record {2}" -f (& $maker $known), (& $maker $pcMac), (& $maker (Get-Hex ([string]$lease.ClientId))))
-    if (-not $printPort) { Add-ByHand $id 'A computer has its address. Ask the branch if the printer is there, and which address its panel shows. Do not change DNS yet.' }
+foreach ($id in $WrongType) {
+    $n = [string]$real[$id]
+    if (-not $devices.ContainsKey($n)) { Say $id 'is no longer in the portal' 'Green'; continue }
+    if ([string]$devices[$n].protocol -like 'escl*') { Say $id 'the portal has it as a scanner now' 'Green'; continue }
+    if (-not (Test-DeviceAlive $n)) { Say $id "no answer, $(Get-AddressState $n)" 'Yellow'; Add-ByHand $id 'Does not answer: look at the printer.'; continue }
+    $code = Get-ScanService "https://$n"
+    if ($code -ne 200) { $code = [Math]::Max($code, (Get-ScanService "http://$n")) }
+    if ($code -eq 200) { $again.Add($id); Say $id 'SCAN SERVICE IS ON, but the portal has it as print only' 'Green' }
+    else               { Say $id "saved as print only, scan service off (answer $code)" 'Yellow'; Add-ByHand $id 'Saved as print only, but this model can scan: switch AirPrint / eSCL scanning on in its web page.' }
 }
 
-# ---- 5. Drivers and paper -------------------------------------------------------------
-Title '5. Drivers and paper'
-$queues = $null
-try { $queues = @(Get-Printer -ErrorAction Stop) } catch { Say '' "Not checked, the queues are not readable: $($_.Exception.Message)" 'Red' }
-foreach ($want in $Drivers.Keys) {
-    if ($queues -eq $null) { break }
-    foreach ($id in $Drivers[$want]) {
-        $q = @($queues | Where-Object { $_.ShareName -eq $real[$id] -or $_.Name -eq $real[$id] })[0]
-        if (-not $q) { Say $id 'has no queue' 'Yellow'; continue }
-        $paper = ''; try { $paper = [string](Get-PrintConfiguration -PrinterName $q.Name -ErrorAction Stop).PaperSize } catch { $paper = 'not readable' }
-        if ($maySetA4 -and $paper -ne 'A4' -and $paper -ne 'not readable') {
-            $before = $paper
-            try {
-                Set-PrintConfiguration -PrinterName $q.Name -PaperSize A4 -ErrorAction Stop
-                $paper = "$([string](Get-PrintConfiguration -PrinterName $q.Name -ErrorAction Stop).PaperSize) (was $before)"
-            } catch { $paper = "$before, A4 FAILED: $($_.Exception.Message)" }
-        }
-        $ok = $q.DriverName -match [regex]::Escape($want) -and $paper -match '^A4\b'
-        Say $id "$($q.DriverName), paper $paper, waiting jobs $($q.JobCount)" $(if ($ok) { 'Green' } else { 'Yellow' })
-        if (-not $ok) { Add-ByHand $id 'Driver or paper is not right: Admin > Health Check > Fix driver or Set A4.' }
+# ---- 3. A computer where a printer should be ------------------------------------------
+Title '3. A Windows computer answers instead of the printer'
+foreach ($id in $Computer) {
+    $n  = [string]$real[$id]
+    if (-not $devices.ContainsKey($n)) { Say $id 'is no longer in the portal' 'Green'; continue }
+    $ip = Get-Address $n
+    if ($ip -eq '') { Say $id 'has no DNS address' 'Yellow'; Add-ByHand $id 'No DNS address: is this printer still there?'; continue }
+    $lease = Get-Lease $ip
+    $pc    = [string]$lease.HostName
+    if ($pc) { $learn.Add(@($pc, 'PC')); $learn.Add(@(($pc -split '\.')[0], 'PC')) }
+    if (Test-TcpPort $n 9100) { Say $id "a printer answers now (print port is open), $(Get-AddressState $n)" 'Green' }
+    else {
+        Say $id "still no printer (print port is closed), name in DHCP: $(if ($pc) { $pc } else { 'none' }), $(Get-AddressState $n)" 'Yellow'
+        Add-ByHand $id 'A computer has this address, and the DHCP reservation is for that computer. Ask the branch where the printer is, and which address and MAC address its panel shows.'
     }
 }
 
-# ---- 6. Toner, the new printer, the rest ----------------------------------------------
-Title '6. Toner and the new printer'
+# ---- 4. Toner and tasks ---------------------------------------------------------------
+Title '4. Toner and open tasks'
 foreach ($id in $Toner) {
     $d = $devices[[string]$real[$id]]
     if (-not $d) { Say $id 'is no longer in the portal' 'Green'; continue }
@@ -290,10 +178,6 @@ foreach ($id in $Toner) {
     if ($level -eq $null) { Say $id 'toner: no value in the portal' 'Yellow'; continue }
     Say $id "toner $level %, read $($d.lastSeen)" $(if ([int]$level -le 10) { 'Yellow' } else { 'Green' })
     if ([int]$level -le 10) { Add-ByHand $id 'Replace the toner.' }
-}
-foreach ($id in $NewOnes) {
-    $n = [string]$real[$id]
-    Say $id "answers: $(Test-DeviceAlive $n), $(Get-AddressState $n)"
 }
 $tasks = @(); $taskText = ''
 try {
@@ -303,7 +187,8 @@ try {
 Say '' "open DNS and DHCP tasks in the portal: $taskText"
 if ($tasks.Count -gt 0) { Add-ByHand '' 'Admin > DNS & DHCP Tasks: press Check DNS, then Dismiss when it is found.' }
 
-Title '7. Server'
+# ---- 5. Server ------------------------------------------------------------------------
+Title '5. Server'
 $copies = @(Get-ChildItem (Join-Path $appData 'Backups') -Directory -ErrorAction SilentlyContinue | Sort-Object Name)
 Say '' "daily data copies: $($copies.Count), newest $(@($copies | Select-Object -Last 1).Name)"
 $asked = 'never seen in the newest web server logs'
@@ -311,20 +196,20 @@ foreach ($f in @(Get-ChildItem 'C:\inetpub\logs\LogFiles\W3SVC*\u_ex*.log' -Erro
     $hit = @(Get-Content $f.FullName -Tail 30000 -ErrorAction SilentlyContinue | Where-Object { $_ -match '/status\.aspx ' })
     if ($hit.Count -gt 0) {
         $p = $hit[-1] -split ' '
-        $asked = "$($hit.Count) times in the newest log, last $($p[0]) $($p[1]) UTC, answer $(@($hit[-1] | Select-String ' ([1-5]\d\d) \d+ \d+ \d+').Matches.Groups[1].Value)"
+        $asked = "$($hit.Count) times in that log, last $($p[0]) $($p[1]) UTC, answer $(@($hit[-1] | Select-String ' ([1-5]\d\d) \d+ \d+ \d+').Matches.Groups[1].Value)"
         break
     }
 }
 Say '' "status page for PRTG was asked: $asked"
 
-# ---- 8. Check again and test ----------------------------------------------------------
-Title '8. Check again and test a scan'
+# ---- 6. Check again and test ----------------------------------------------------------
+Title '6. Check again and test a scan'
 if (-not $mayCheck) { Say '' "not done (your answer was no). Scan service is on at: $(if ($again.Count) { $again -join ', ' } else { 'none' })" }
 else {
     foreach ($id in $again) {
         if ([string]$devices[[string]$real[$id]].protocol -notlike 'escl*') {
             Say $id 'the portal checks it again:'
-            Add-Output (Invoke-PortalScript 'Discover-Scanners.ps1' @{ NameFilter = $real[$id] } | Select-Object -Last 25)
+            Add-Output (Invoke-PortalScript 'Discover-Scanners.ps1' @{ NameFilter = $real[$id]; ForceEsclProbe = $true } | Select-Object -Last 25)
         }
     }
     foreach ($id in @($again) + $TestScan) {
@@ -336,9 +221,20 @@ else {
     }
 }
 
-# ---- 9. DHCP --------------------------------------------------------------------------
-Title '9. DHCP count and plan'
-if (-not $mayPlan) { Say '' 'not done (your answer was no)' }
+# ---- 7. DHCP --------------------------------------------------------------------------
+Title '7. DHCP'
+# A new reservation shows as unused until the printer asks for its address again.
+$used = @(); $unused = @(); $unknown = @()
+foreach ($id in $Reserved) {
+    $lease = Get-Lease (Get-Address ([string]$real[$id]))
+    if (-not $lease)                                    { $unknown += $id }
+    elseif ($lease.AddressState -eq 'ActiveReservation') { $used += $id }
+    else                                                { $unused += $id }
+}
+Say '' "new reservations of 30 December, in use: $($used.Count) of $($Reserved.Count)"
+if ($unused.Count)  { Say '' "not used yet: $($unused -join ', ')" 'Yellow' }
+if ($unknown.Count) { Say '' "no DHCP record found: $($unknown -join ', ')" 'Yellow' }
+if (-not $mayPlan) { Say '' 'count and plan: not done (your answer was no)' }
 else {
     Add-Output (Invoke-PortalScript 'Sync-DhcpLeaseStatus.ps1' | Select-Object -Last 120)
     Add-Output (Invoke-PortalScript 'New-VlanMigrationPlan.ps1' | Select-Object -Last 120)
@@ -371,7 +267,9 @@ try {
     Import-AnonMap $ctx (Import-Csv $mapPath -Encoding UTF8)
     foreach ($x in $learn) { $null = Add-AnonValue $ctx $x[0] $x[1] }
     if ($dhcpServer) { $null = Add-AnonValue $ctx $dhcpServer 'HOST' }
-    $lines = @(Remove-AnonFreeText $report.ToArray() | ForEach-Object { Protect-AnonText $ctx $_ })
+    # The DHCP scripts print branch numbers and the first half of the addresses.
+    $told = @($report | ForEach-Object { $_ -replace '(?i)\bbranch(es)?\s+\d+', 'branch (hidden)' -replace '\b\d{1,3}\.\d{1,3}\.(?=[^\d\s]|\s|$)', 'x.x.' })
+    $lines = @(Remove-AnonFreeText $told | ForEach-Object { Protect-AnonText $ctx $_ })
     if (-not $export) { $exportText = Protect-AnonText $ctx $exportText }
     $text = Protect-AnonKnown $ctx (($lines -join "`r`n") + "`r`n`r`n" + $exportText)
 
